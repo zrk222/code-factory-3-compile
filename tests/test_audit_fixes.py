@@ -158,7 +158,7 @@ def test_malformed_golden_rows_get_a_shape_error_not_a_traceback(tmp_path):
                     encoding="utf-8")
     with pytest.raises(CliError, match="E_GOLDEN_SHAPE: .*:1: .*missing: input_text, extracted"):
         _goldens_for("w", tmp_path)
-    path.write_text('{"input_text": "t", "extracted": {}, "expected": {"status": "APPROVED", "reason": "x"}}\nnot json\n',
+    path.write_text('{"case_id": "c1", "input_text": "t", "extracted": {}, "expected": {"status": "APPROVED", "reason": "x"}}\nnot json\n',
                     encoding="utf-8")
     with pytest.raises(CliError, match=r"E_GOLDEN_SHAPE: .*:2: not JSON"):
         _goldens_for("w", tmp_path)
