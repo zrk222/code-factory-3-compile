@@ -90,6 +90,11 @@ hsf harness seed --from all --feature shop   # gates + features from SpecLine pl
 hsf harness seal --reason "..." --approver me --yes   # owner re-seal after editing protected files
 ```
 
+`check` reuses a gate's last pass only when the gate lists `inputs` in `harness/harness.yaml` and every file
+those globs match is byte-identical. `inputs: ["**"]` is the safe broad choice: the harness's own cache and
+progress log and interpreter byproducts (`__pycache__/`, `.pytest_cache/`, `.mypy_cache/`) are left out of the
+key, while dependencies and evidence stay in it. A gate without `inputs` always runs.
+
 Guarantees the guard enforces, each with a regression test:
 - Protected files are byte-identical after a kept repair: tests, colocated `*.test.*` / `*.spec.*` /
   `__tests__` / `conftest.py`, goldens, specs, the ledger text and gate commands.

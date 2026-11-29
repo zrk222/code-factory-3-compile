@@ -580,3 +580,26 @@ def test_proof_manifest_declares_a_gate_result_output_and_record_writes_it(tmp_p
                         summary={"gate": "unit", "passed": True, "classification": "ok", "output_tail": "secret"})
     written = (tmp_path / ".hsf-harness" / "gates" / "unit.json").read_text(encoding="utf-8")
     assert '"passed": true' in written and "secret" not in written and ok is False
+
+
+def test_a_broad_gate_cache_hits_despite_harness_and_bytecode_byproducts(tmp_path):
+    from hsf.harness.gates import _harness_byproduct
+    root = tmp_path / "app"
+    (root / "src" / "__pycache__").mkdir(parents=True)
+    (root / "src" / "calc.py").write_text(FIXED)
+    counter = tmp_path / "runs"  # outside the root: a gate that writes into its own inputs can never hit
+    gate = GateSpec(id="unit", kind="unit", flake_retries=0, inputs=["**"],
+                    run=PY + f" -c \"from pathlib import Path; p = Path(r'{counter}'); "
+                    "p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\"")
+    first, = run_gates([gate], root)
+    (root / "src" / "__pycache__" / "calc.cpython-313.pyc").write_bytes(b"x")
+    (root / "harness").mkdir()
+    (root / "harness" / "progress.jsonl").write_text("{}\n")
+    second, = run_gates([gate], root)
+    assert first.classification == "ok" and second.classification == "cached" and counter.read_text() == "1"
+    (root / "src" / "calc.py").write_text(BUGGY)
+    assert run_gates([gate], root)[0].classification == "ok" and counter.read_text() == "2"
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "dep.js").write_text("x")
+    assert run_gates([gate], root)[0].classification == "ok" and counter.read_text() == "3"
+    assert _harness_byproduct("src/__pycache__/") and not _harness_byproduct("node_modules/")
