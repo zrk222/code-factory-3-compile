@@ -127,8 +127,20 @@ def cache_key(gate: GateSpec, root: Path, digests: dict[str, str] | None = None)
         return None
     from .guard import matches, tree_digests
     digests = digests if digests is not None else tree_digests(root)
-    files = {path: digest for path, digest in digests.items() if matches(path, gate.inputs)}
+    files = {path: digest for path, digest in digests.items()
+             if matches(path, gate.inputs) and not _harness_byproduct(path)}
     return sha256(json.dumps({"run": gate.run, "files": files}, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+# What the harness and the interpreter write while checking: never an input a gate's verdict depends on, so a
+# broad `inputs: ["**"]` can still hit. Dependencies (node_modules/, .venv/) and evidence stay in the key.
+_BYPRODUCT_DIRS = ("__pycache__/", ".pytest_cache/", ".mypy_cache/")
+
+
+def _harness_byproduct(path: str) -> bool:
+    from .guard import CACHE_FILE, HARNESS_WRITES, matches
+    return (path == CACHE_FILE or matches(path, HARNESS_WRITES)
+            or path.endswith(_BYPRODUCT_DIRS) and path.rsplit("/", 2)[-2] + "/" in _BYPRODUCT_DIRS)
 
 
 def _load_cache(root: Path) -> dict:
