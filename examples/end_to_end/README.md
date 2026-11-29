@@ -9,8 +9,8 @@ Run from the repository root:
 python -m pip install -e ".[dev]"
 hsf validate specs/refund_review.yaml
 hsf compile specs/refund_review.yaml
-hsf goldens registry_store/refund_review-*.py refund_review
-hsf aku specs/refund_review.yaml --receipt receipts/refund_review-*.receipt.json -o examples/end_to_end/refund_review.aku.json
+hsf goldens registry_store/refund_review-<sha>.py refund_review
+hsf aku specs/refund_review.yaml --receipt receipts/refund_review-<sha>.receipt.json -o examples/end_to_end/refund_review.aku.json
 hsf meter
 ```
 

@@ -68,9 +68,9 @@ Then make it yours in under a minute:
 
 ```bash
 hsf init my_workflow          # scaffold spec + goldens
-hsf compile specs/my_workflow.yaml
-hsf serve registry_store/my_workflow-*.py    # instant REST endpoint (pip install .[serve])
-hsf badge receipts/my_workflow-*.receipt.json  # evidence-owned SVG badge for your README
+hsf compile specs/my_workflow.yaml # prints the exact artifact and receipt paths; use them below
+hsf serve registry_store/my_workflow-<sha>.py    # instant REST endpoint (pip install .[serve])
+hsf badge receipts/my_workflow-<sha>.receipt.json  # evidence-owned SVG badge for your README
 ```
 
 ## Self-healing app harness
@@ -177,10 +177,10 @@ For local development from a checkout:
 pip install -e ".[dev]"
 hsf validate specs/glp1_review.yaml
 hsf compile  specs/glp1_review.yaml          # deterministic template engine
-hsf run registry_store/glp1_review-*.py \
+hsf run registry_store/glp1_review-<sha>.py \
     --text "Patient note..." \
     --extracted '{"has_t2d_diagnosis": true, "current_a1c": 7.2, "bmi": 28.0}'
-hsf goldens registry_store/glp1_review-*.py glp1_review   # every golden must pass
+hsf goldens registry_store/glp1_review-<sha>.py glp1_review   # every golden must pass
 hsf challenge specs/glp1_review.yaml          # corrupt every decision branch; goldens must reject each mutant
 hsf aku specs/glp1_review.yaml -o glp1_review.aku.json    # seven-part AKU export
 hsf topology topology.yaml                                # validate workflow graph
@@ -201,8 +201,8 @@ PowerShell does not always expand wildcards the same way Unix shells do, so the
 CLI accepts globs directly:
 
 ```powershell
-hsf goldens "registry_store/glp1_review-*.py" glp1_review
-hsf aku specs/glp1_review.yaml --receipt "receipts/glp1_review-*.receipt.json"
+hsf goldens registry_store/glp1_review-<sha>.py glp1_review
+hsf aku specs/glp1_review.yaml --receipt "receipts/glp1_review-<sha>.receipt.json"
 ```
 
 Two compile engines, identical gates:
@@ -272,7 +272,7 @@ key files from your key-management process; keep the private key outside the reg
 
 ```sh
 hsf compile specs/refund_review.yaml --signing-key /secure/private.raw
-hsf run "registry_store/refund_review-*.py" --trusted-public-key /secure/public.raw --structured-only --extracted '{"within_return_window":true,"amount":25,"item_damaged":false}'
+hsf run registry_store/refund_review-<sha>.py --trusted-public-key /secure/public.raw --structured-only --extracted '{"within_return_window":true,"amount":25,"item_damaged":false}'
 ```
 
 For a ForgeLine handoff, use the emitted command with
@@ -348,8 +348,8 @@ See `examples/end_to_end/` for a complete `refund_review` run:
 ```bash
 hsf validate specs/refund_review.yaml
 hsf compile specs/refund_review.yaml
-hsf goldens registry_store/refund_review-*.py refund_review
-hsf aku specs/refund_review.yaml --receipt receipts/refund_review-*.receipt.json --require-autonomous
+hsf goldens registry_store/refund_review-<sha>.py refund_review
+hsf aku specs/refund_review.yaml --receipt receipts/refund_review-<sha>.receipt.json --require-autonomous
 hsf meter
 ```
 

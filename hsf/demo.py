@@ -73,4 +73,5 @@ def run_demo() -> None:
         )
         _p(f"   audit log flagged   ->  {flags}")
         _p("\nThe decision logic is static code. There is no prompt to inject.\n")
-        _p("Receipts, goldens, gates: `hsf compile specs/glp1_review.yaml` - try your own: `hsf init my_workflow`")
+        _p(f"Artifact: {path.resolve()}")
+        _p("Try your own: `hsf init my_workflow`, then `hsf compile specs/my_workflow.yaml`")

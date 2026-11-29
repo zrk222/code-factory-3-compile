@@ -58,6 +58,7 @@ def write_receipt(out_dir: Path, *, spec_id: str, spec_sha: str, artifact_sha: s
         "ltap": ["ingest", "decide", "act", "update", "audit"],
         "spec_id": spec_id, "spec_sha": spec_sha, "artifact_sha": artifact_sha,
         **({"spec_file_sha256": compile_meta["spec_file_sha256"]} if "spec_file_sha256" in compile_meta else {}),
+        **({"goldens_sha256": compile_meta["goldens_sha256"]} if "goldens_sha256" in compile_meta else {}),
         "doctrine_hash": doctrine_hash(),
         "engine": compile_meta.get("engine"),
         "attempts": compile_meta.get("attempts", 1),
@@ -81,5 +82,13 @@ def write_receipt(out_dir: Path, *, spec_id: str, spec_sha: str, artifact_sha: s
         "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
     }
     p = out_dir / f"{spec_id}-{artifact_sha[:12]}.receipt.json"
+    try:
+        previous = json.loads(p.read_text())
+    except (OSError, ValueError):
+        previous = None
+    volatile = ("compiled_at", "generated_at")
+    if isinstance(previous, dict) and ({k: v for k, v in previous.items() if k not in volatile}
+                                       == {k: v for k, v in receipt.items() if k not in volatile}):
+        return p  # same evidence: a recompile does not rewrite a receipt the harness guard has sealed
     p.write_text(json.dumps(receipt, indent=2, sort_keys=True))
     return p

@@ -25,14 +25,24 @@ def _suggest_name(name: str) -> str:
     return cleaned if cleaned and cleaned[0].isalpha() else f"wf_{cleaned}".rstrip("_")
 
 
-def _compile_failure_hint(exc) -> str:
-    """Name the first failing gate and finding from the remediation evidence (H-UX-5)."""
+def _compile_failure_hint(exc, goldens: Path | None = None) -> str:
+    """Name the failing gate and show its first findings (case id, got, expected) from the evidence (H-UX-5)."""
     for attempt in reversed(getattr(exc, "evidence", None) or []):
         for result in attempt.get("results", []):
             if not result.get("passed", True):
-                finding = (result.get("findings") or [{}])[0]
-                code = finding.get("code") if isinstance(finding, dict) else finding
-                return f" (gate {result.get('gate')} failed: {code or 'see evidence'}; rerun with --json for full evidence)"
+                findings = result.get("findings") or [{}]
+                code = findings[0].get("code") if isinstance(findings[0], dict) else findings[0]
+                lines = [f" (gate {result.get('gate')} failed: {code or 'see evidence'}; "
+                         "rerun with --json for full evidence)"]
+                for finding in findings[:5]:
+                    message = str(finding.get("message", "") if isinstance(finding, dict) else finding).strip()
+                    if message:
+                        lines.append("  " + (message.splitlines()[-1] if code == "HSF-EXE-001" else message))
+                if len(findings) > 5:
+                    lines.append(f"  ... and {len(findings) - 5} more")
+                if goldens is not None and result.get("gate") == "accuracy":
+                    lines.append(f"  goldens: {goldens}")
+                return "\n".join(lines)
     return ""
 
 
@@ -41,21 +51,26 @@ def _resolve_existing(path_or_glob: str, *, kind: str = "file") -> Path:
     if path.exists():
         return path
     matches = sorted(Path(p) for p in glob.glob(path_or_glob))
-    if matches:
-        return matches[-1]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:  # lexical order is not age: picking one could run a stale artifact
+        raise CliError(f"{path_or_glob} matches {len(matches)} files; pass the exact path `hsf compile` printed:\n  "
+                       + "\n  ".join(str(m) for m in matches))
     raise CliError(f"{kind} not found: {path_or_glob}. {_MISSING_HINTS.get(kind, _MISSING_HINTS['file'])}")
 
 def _load(spec_path):
     from hsf.spec import load_spec
     return load_spec(_resolve_existing(spec_path, kind="spec"))
 
-_GOLDEN_KEYS = ("input_text", "extracted", "expected")
+_GOLDEN_KEYS = ("input_text", "extracted", "expected", "case_id")
 
 
 def _goldens_for(spec_id: str, root: Path | None = None) -> list[dict]:
     p = (root or Path(".")) / "goldens" / spec_id / "cases.jsonl"
     if not p.exists():
-        raise CliError(f"goldens not found for spec_id={spec_id!r}: {p}")
+        raise CliError(f"goldens not found for spec_id={spec_id!r}: {p}. "
+                       f"Draft inputs with `hsf goldens-draft specs/<spec>.yaml`, fill every `expected`, "
+                       f"then save the file as {p.name}")
     rows = []
     for number, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
@@ -67,7 +82,7 @@ def _goldens_for(spec_id: str, root: Path | None = None) -> list[dict]:
         missing = [key for key in _GOLDEN_KEYS if not isinstance(row, dict) or key not in row]
         expected = row.get("expected") if isinstance(row, dict) else None
         if missing or not isinstance(expected, dict) or not {"status", "reason"} <= set(expected):
-            raise CliError(f"E_GOLDEN_SHAPE: {p}:{number}: each row needs input_text, extracted and "
+            raise CliError(f"E_GOLDEN_SHAPE: {p}:{number}: each row needs input_text, extracted, case_id and "
                            f"expected{{status, reason}} (missing: {', '.join(missing) or 'expected.status/reason'})")
         rows.append(row)
     return rows
@@ -118,11 +133,30 @@ def _schema_of(spec) -> dict:
                 out[k] = d
     return out
 
+def _resolve_activities(spec) -> None:
+    from hsf.context.lsp_resolver import UnknownActivity, resolve_signatures
+    try:
+        resolve_signatures([s.activity for s in spec.steps if s.type == "activity" and s.activity])
+    except UnknownActivity as exc:
+        raise CliError(str(exc.args[0] if exc.args else exc)) from None
+
+
 def cmd_validate(args):
     spec, sha = _load(args.spec)
+    _resolve_activities(spec)
     print(f"OK {spec.workflow_spec} v{spec.version} sha={sha[:16]}…")
+    print(f"next: hsf compile {args.spec}")
 
 def cmd_compile(args):
+    specs = args.spec
+    for one in specs:
+        args.spec = one
+        _compile_one(args)
+    args.spec = specs
+
+
+def _compile_one(args):
+    import hashlib
     from hsf.foundry.regeneration import compile_with_regeneration
     from hsf.gates.pipeline import run_pipeline, write_receipt
     from hsf.registry import store_artifact, RegistryError
@@ -130,6 +164,8 @@ def cmd_compile(args):
     spec_path = _resolve_existing(args.spec, kind="spec").resolve()
     spec, sha = load_spec(spec_path, expected_file_sha256=args.expected_spec_file_sha256)
     root = Path(args.root).resolve() if args.root else spec_path.parent.parent
+    _resolve_activities(spec)
+    args.goldens_path = root / "goldens" / spec.workflow_spec / "cases.jsonl"
     goldens = _goldens_for(spec.workflow_spec, root)
     if not goldens:
         raise CliError("compile requires reviewed golden cases")
@@ -158,13 +194,23 @@ def cmd_compile(args):
         raise CliError(str(exc)) from exc
     if args.expected_spec_file_sha256 is not None:
         meta["spec_file_sha256"] = args.expected_spec_file_sha256
+    meta["goldens_sha256"] = hashlib.sha256(args.goldens_path.read_bytes()).hexdigest()
     receipt = write_receipt(_rooted("receipts", args.root), spec_id=spec.workflow_spec, spec_sha=sha,
                             artifact_sha=art_sha, compile_meta=meta, results=results, shipped=passed)
+    challenge = _challenge(spec_path, spec, root, None) if args.challenge else None
+    artifact = path.resolve()
     if args.json:
         print(json.dumps({"shipped": passed, "artifact": str(path), "artifact_sha256": art_sha,
-                          "receipt": str(receipt), "attempts": meta["attempts"], "engine": meta["engine"]}))
+                          "receipt": str(receipt), "attempts": meta["attempts"], "engine": meta["engine"],
+                          **({"challenge": challenge} if challenge else {}),
+                          "next_argv": ["hsf", "goldens", str(artifact), spec.workflow_spec]}))
     else:
         print(f"COMPILED {path}\nRECEIPT  {receipt}\nshipped={passed} attempts={meta['attempts']}")
+        if challenge:
+            print(f"CHALLENGE {challenge['receipt_path']} passed={challenge['passed']}")
+        print(f"next: hsf run {artifact} --extracted '{{...}}'   or   hsf goldens {artifact} {spec.workflow_spec}")
+    if challenge and not challenge["passed"]:
+        raise SystemExit(1)
 
 
 def cmd_run(args):
@@ -246,17 +292,25 @@ def cmd_meter(args):
     from hsf.telemetry import context_token_report
     print(json.dumps(context_token_report(max_tokens=args.max_tokens), indent=2))
 
-def cmd_challenge(args):
+def _challenge(spec_path: Path, spec, root: Path, output: str | None, feature: str | None = None) -> dict:
     from hsf.challenge import challenge_spec
+    _goldens_for(spec.workflow_spec, root)  # malformed rows get E_GOLDEN_SHAPE with file:line, not a traceback
+    payload = challenge_spec(spec_path, root / "goldens" / spec.workflow_spec / "cases.jsonl")
+    payload["workflow_spec"] = spec.workflow_spec
+    if feature:  # the brick feature name Code Factory's passport binds; the workflow id stays in workflow_spec
+        payload["feature"] = feature
+    out = Path(output) if output else root / ".hsf" / spec.workflow_spec / "challenge.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    return payload | {"receipt_path": str(out)}
+
+
+def cmd_challenge(args):
     spec_path = _resolve_existing(args.spec, kind="spec")
     root = Path(args.root).resolve() if args.root else spec_path.resolve().parent.parent
     spec, _ = _load(args.spec)
-    golden_path = root / "goldens" / spec.workflow_spec / "cases.jsonl"
-    payload = challenge_spec(spec_path, golden_path)
-    out = Path(args.output) if args.output else root / ".hsf" / spec.workflow_spec / "challenge.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    print(json.dumps(payload | {"receipt_path": str(out)}, indent=2))
+    payload = _challenge(spec_path, spec, root, args.output, args.feature)
+    print(json.dumps(payload, indent=2))
     if not payload["passed"]:
         raise SystemExit(1)
 
@@ -269,8 +323,11 @@ def main(argv=None):
         return
     p = argparse.ArgumentParser(prog="hsf", description="Harness Software Factory")
     sub = p.add_subparsers(required=True, dest="cmd")
-    s = sub.add_parser("validate"); s.add_argument("spec"); s.set_defaults(fn=cmd_validate)
-    s = sub.add_parser("compile"); s.add_argument("spec")
+    s = sub.add_parser("validate", help="load and check a workflow spec without compiling")
+    s.add_argument("spec"); s.set_defaults(fn=cmd_validate)
+    s = sub.add_parser("compile", help="compile specs through the four gates; store, sign and receipt the artifact")
+    s.add_argument("spec", nargs="+", help="one or more workflow spec YAML files")
+    s.add_argument("--challenge", action="store_true", help="also run `hsf challenge` after a shipped compile")
     s.add_argument("--engine", default="template", choices=["template", "llm"])
     s.add_argument("--expected-spec-file-sha256", help="pin the exact handoff YAML bytes")
     s.add_argument("--remediation", choices=["template-fallback", "off"], default="template-fallback")
@@ -279,34 +336,45 @@ def main(argv=None):
     s.add_argument("--root", help="project root for goldens, registry and receipts (default: the spec's grandparent "
                    "for goldens and the current directory for outputs)")
     s.add_argument("--signing-key", help="Ed25519 private-key file; omitted uses legacy local HMAC")
-    s = sub.add_parser("run"); s.add_argument("artifact"); s.add_argument("--text", default="")
+    s = sub.add_parser("run", help="run a compiled artifact on one input")
+    s.add_argument("artifact"); s.add_argument("--text", default="")
     s.add_argument("--extracted", default=""); s.set_defaults(fn=cmd_run)
     s.add_argument("--trusted-public-key", help="operator-pinned Ed25519 public-key file")
     s.add_argument("--expected-sha", help="expected full artifact SHA-256")
     s.add_argument("--structured-only", action="store_true", help="validate structured fields without a model provider; requires pinned public key")
-    s = sub.add_parser("goldens"); s.add_argument("artifact"); s.add_argument("spec_id"); s.set_defaults(fn=cmd_goldens)
-    s.add_argument("--root", help="project root that holds goldens/")
+    s = sub.add_parser("goldens", help="score a compiled artifact against its golden cases")
+    s.add_argument("artifact"); s.add_argument("spec_id"); s.set_defaults(fn=cmd_goldens)
+    s.add_argument("--root", help="project root that holds goldens/ (default: current directory)")
     s = sub.add_parser("goldens-draft", help="draft golden inputs for review (expected answers are left null)")
     s.add_argument("spec"); s.add_argument("--root"); s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_goldens_draft)
-    s = sub.add_parser("init"); s.add_argument("name"); s.set_defaults(fn=cmd_init)
-    s = sub.add_parser("demo"); s.set_defaults(fn=cmd_demo)
-    s = sub.add_parser("serve"); s.add_argument("artifact")
+    s = sub.add_parser("init", help="scaffold a spec and golden file for a new workflow")
+    s.add_argument("name"); s.set_defaults(fn=cmd_init)
+    s = sub.add_parser("demo", help="compile, gate and run the bundled example end to end")
+    s.set_defaults(fn=cmd_demo)
+    s = sub.add_parser("serve", help="serve a compiled artifact over HTTP (needs the [serve] extra)")
+    s.add_argument("artifact")
     s.add_argument("--host", default="127.0.0.1"); s.add_argument("--port", type=int, default=8317)
     s.set_defaults(fn=cmd_serve)
-    s = sub.add_parser("badge"); s.add_argument("receipt"); s.set_defaults(fn=cmd_badge)
-    s = sub.add_parser("aku"); s.add_argument("spec")
+    s = sub.add_parser("badge", help="print a status badge from a compile receipt")
+    s.add_argument("receipt"); s.set_defaults(fn=cmd_badge)
+    s = sub.add_parser("aku", help="export an agent knowledge unit for a compiled spec")
+    s.add_argument("spec")
     s.add_argument("--receipt", default=None)
-    s.add_argument("-o", "--output", default=None)
+    s.add_argument("-o", "--output", "--out", dest="output", default=None)
     s.add_argument("--require-autonomous", action="store_true")
     s.add_argument("--root", help="directory for the default AKU output")
     s.set_defaults(fn=cmd_aku)
-    s = sub.add_parser("topology"); s.add_argument("manifest"); s.set_defaults(fn=cmd_topology)
-    s = sub.add_parser("bench"); s.add_argument("--compile-tokens", type=int, default=34000); s.set_defaults(fn=cmd_bench)
-    s = sub.add_parser("meter"); s.add_argument("--max-tokens", type=int, default=32000); s.set_defaults(fn=cmd_meter)
-    s = sub.add_parser("challenge"); s.add_argument("spec"); s.add_argument("-o", "--output", default=None); s.set_defaults(fn=cmd_challenge)
-    s.add_argument("--root", help="project root that holds goldens/ and .hsf/")
-    s = sub.add_parser("version"); s.add_argument("--json", action="store_true")
+    s = sub.add_parser("topology", help="validate a multi-workflow topology manifest")
+    s.add_argument("manifest"); s.set_defaults(fn=cmd_topology)
+    s = sub.add_parser("bench", help="token break-even estimate for compiled vs prompted logic"); s.add_argument("--compile-tokens", type=int, default=34000); s.set_defaults(fn=cmd_bench)
+    s = sub.add_parser("meter", help="token report for the context modules"); s.add_argument("--max-tokens", type=int, default=32000); s.set_defaults(fn=cmd_meter)
+    s = sub.add_parser("challenge", help="mutate the spec and prove the goldens catch every mutant")
+    s.add_argument("spec"); s.add_argument("-o", "--output", "--out", dest="output", default=None)
+    s.add_argument("--feature", help="feature name recorded in the receipt (default: the workflow id)")
+    s.set_defaults(fn=cmd_challenge)
+    s.add_argument("--root", help="project root that holds goldens/ and .hsf/ (default: the spec's grandparent)")
+    s = sub.add_parser("version", help="print the version and build provenance"); s.add_argument("--json", action="store_true")
     from hsf.harness.cli import register as _register_harness
     _register_harness(sub)
     args = p.parse_args(argv)
@@ -321,21 +389,24 @@ def main(argv=None):
             raise SystemExit(rc)
     except (ValueError, OSError, RuntimeError, KeyError) as exc:
         from hsf.spec import SpecError
+        where = f" (in {args.spec})" if isinstance(exc, SpecError) and isinstance(getattr(args, "spec", None), str) else ""
         if args.cmd == "harness" or isinstance(exc, SpecError):
             if not (args.cmd == "compile" and getattr(args, "json", False)):
-                _die(str(exc))
+                _die(str(exc) + where)
         if isinstance(exc, KeyError):
             raise
         if args.cmd != "compile" and not isinstance(exc, (CliError, SpecError)):
             raise
         if args.cmd == "compile" and args.json:
-            result = {"shipped": False, "error": {"code": getattr(exc, "code", "E_COMPILE"),
+            leading = str(exc).split(":", 1)[0]
+            code = getattr(exc, "code", None) or (leading if leading.startswith("E_") and " " not in leading else "E_COMPILE")
+            result = {"shipped": False, "error": {"code": code,
                                                   "message": str(exc)}}
             if hasattr(exc, "evidence"):
                 result["remediation_attempts"] = exc.evidence
             print(json.dumps(result))
             raise SystemExit(2) from None
-        _die(str(exc) + (_compile_failure_hint(exc) if args.cmd == "compile" else ""))
+        _die(str(exc) + (_compile_failure_hint(exc, getattr(args, "goldens_path", None)) if args.cmd == "compile" else ""))
 
 if __name__ == "__main__":
     main()
