@@ -80,18 +80,33 @@ def cmd_check(args) -> int:
     if broken and not args.allow_drift:
         print("refusing to run gates: " + "; ".join(broken) + " (use --allow-drift to run anyway)", file=sys.stderr)
         return 3
+    known = {gate.id for gate in spec.gates}
+    unknown = set(args.gate or ()) - known
+    if unknown:
+        print("unknown harness gate(s): " + ", ".join(sorted(unknown)), file=sys.stderr)
+        return 2
     args.no_cache = args.no_cache or bool(os.environ.get("CI"))
     from .gates import gate_env
     runs = run_gates(spec.gates, root, only=args.gate or None, parallel=spec.parallel_gates,
-                     use_cache=not args.no_cache and spec.cache == "local", env=gate_env(spec.env_allow))
+                     use_cache=not args.no_cache and spec.cache == "local", env=gate_env(spec.env_allow),
+                     fail_fast=args.fail_fast)
     bad = failing(runs, spec.gates)
     regressed = _record_regressions(root, spec, runs) if not broken else []
-    payload = {"passed": not bad, "gates": [run.summary() for run in runs], "regressed_features": regressed,
+    selected = set(args.gate) if args.gate else known
+    _emit_check(args, runs, not bad, regressed, selected)
+    return int(bool(bad))
+
+
+def _emit_check(args, runs, passed, regressed, selected):
+    payload = {"passed": passed, "gates": [run.summary() for run in runs], "regressed_features": regressed,
                "attribution": _check_attribution(runs)}
-    lines = [f"{'PASS' if r.passed else 'FAIL'} {r.gate} [{r.classification}] {r.duration_s:.1f}s" for r in runs]
+    lines = [f"{'PASS' if run.passed else 'FAIL'} {run.gate} [{run.classification}] {run.duration_s:.1f}s" for run in runs]
+    if args.fail_fast:
+        deferred = sorted(selected - {run.gate for run in runs})
+        payload["deferred_gates"] = deferred
+        lines += [f"DEFERRED {gate} (earlier required gate failed)" for gate in deferred]
     lines += [f"REGRESSED {feature} (passes reset to false)" for feature in regressed]
     _emit(payload, args.json, lines)
-    return 0 if not bad else 1
 
 
 _ATTRIBUTION = {"timeout": "runtime_timeout", "environment": "runtime_crash", "build": "runtime_crash",
@@ -304,6 +319,7 @@ def register(sub) -> None:
     s = hs.add_parser("status"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_status)
     s = hs.add_parser("check"); s.add_argument("--gate", action="append"); s.add_argument("--json", action="store_true")
     s.add_argument("--no-cache", action="store_true", help="re-run gates even when their inputs are unchanged")
+    s.add_argument("--fail-fast", action="store_true", help="defer later gate tiers after a required failure")
     s.add_argument("--allow-drift", action="store_true", help="run gates even if protected files or the ledger changed")
     s.set_defaults(fn=cmd_check)
     s = hs.add_parser("heal"); s.add_argument("--repair-command"); s.add_argument("--max-attempts", type=int)

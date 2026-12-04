@@ -9,7 +9,10 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
+from itertools import groupby
+from operator import attrgetter
 from pathlib import Path
 from typing import Callable
 
@@ -169,39 +172,61 @@ def _planned(gate: GateSpec, plan: dict[str, str] | None) -> GateRun | None:
     return None
 
 
+def _gate_results(gates, one, parallel, fail_fast):
+    tiers = (gates,)
+    if fail_fast:
+        by_tier = attrgetter("tier")
+        tiers = (group for _, group in groupby(sorted(gates, key=by_tier), key=by_tier))
+    with ThreadPoolExecutor(max_workers=max(1, min(parallel, len(gates) or 1))) as pool:
+        for tier in tiers:
+            batch = list(tier)
+            results = list(zip(batch, pool.map(one, batch)))
+            yield from results
+            if fail_fast and any(gate.required and not run.passed for gate, (run, _) in results):
+                break
+
+
+def _run_or_reuse(gate, root, env, plan, cache, digests, local_cache):
+    planned = _planned(gate, plan)
+    if planned is not None:
+        return planned, None
+    key = cache_key(gate, root, digests) if local_cache else None
+    if key is not None and cache.get(gate.id) == key:
+        return GateRun(gate.id, gate.kind, True, 0, 0.0, "", "cached", "", 0), key
+    return run_gate(gate, root, env), key
+
+
+def _remember_gate(gate, run, key, cache, recorder):
+    if key is not None and run.passed and run.classification == "ok":
+        cache[gate.id] = key
+    elif not run.passed:
+        cache.pop(gate.id, None)
+    if recorder and gate.read_only and run.passed and run.classification == "ok" and run.attempts:
+        recorder(gate, run)
+
+
 def run_gates(gates, root: Path, only: list[str] | None = None, *, parallel: int = 1, use_cache: bool = True,
               env: dict | None = None, planner: Planner | None = None, recorder: Recorder | None = None,
-              digests: dict[str, str] | None = None) -> list[GateRun]:
+              digests: dict[str, str] | None = None, fail_fast: bool = False) -> list[GateRun]:
     """Run the selected gates (in parallel when asked). A pass whose inputs are byte-identical is reused from
-    the local cache, or from `factory proofs` when a planner is given."""
+    the local cache, or from `factory proofs` when a planner is given. A fail-fast
+    check treats tiers as barriers and stops after a required gate fails."""
     selected = [gate for gate in gates if only is None or gate.id in only]
     plan = planner() if planner else None
-    cache = _load_cache(root) if use_cache and planner is None else {}
-    if use_cache and planner is None and digests is None and any(gate.inputs for gate in selected):
+    local_cache = use_cache and planner is None
+    cache = _load_cache(root) if local_cache else {}
+    if local_cache and digests is None and any(gate.inputs for gate in selected):
         from .guard import tree_digests
         digests = tree_digests(root)
 
-    def one(gate: GateSpec) -> tuple[GateRun, str | None]:
-        planned = _planned(gate, plan)
-        if planned is not None:
-            return planned, None
-        key = cache_key(gate, root, digests) if use_cache and planner is None else None
-        if key is not None and cache.get(gate.id) == key:
-            return GateRun(gate.id, gate.kind, True, 0, 0.0, "", "cached", "", 0), key
-        return run_gate(gate, root, env), key
-
-    with ThreadPoolExecutor(max_workers=max(1, min(parallel, len(selected) or 1))) as pool:
-        results = list(pool.map(one, selected))
-    for gate, (run, key) in zip(selected, results):
-        if key is not None and run.passed and run.classification == "ok":
-            cache[gate.id] = key
-        elif not run.passed:
-            cache.pop(gate.id, None)
-        if recorder and gate.read_only and run.passed and run.classification == "ok" and run.attempts:
-            recorder(gate, run)
-    if use_cache and planner is None:
+    one = partial(_run_or_reuse, root=root, env=env, plan=plan, cache=cache, digests=digests, local_cache=local_cache)
+    results = []
+    for gate, (run, key) in _gate_results(selected, one, parallel, fail_fast):
+        results.append(run)
+        _remember_gate(gate, run, key, cache, recorder)
+    if local_cache:
         _save_cache(root, cache)
-    return [run for run, _ in results]
+    return results
 
 
 def failing(runs: list[GateRun], gates) -> list[GateRun]:
