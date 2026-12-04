@@ -83,6 +83,75 @@ def test_discovery_rejects_conflicting_observations(discovery, capsys):
     assert not result.out
 
 
+def test_reviewed_recurrence_compiles_with_pinned_inputs_and_standard_gates(discovery, tmp_path, capsys):
+    spec, log, digest, write_log = discovery
+    rows = [dict(observation_id=f"event-{number}", spec_file_sha256=digest) for number in range(3)]
+    original = (REPO / "goldens" / spec.stem / "cases.jsonl").read_bytes()
+    golden_path = tmp_path / "goldens" / spec.stem / "cases.jsonl"
+    registry = tmp_path / "registry_store"
+    receipts = tmp_path / "receipts"
+    discover = ["discover", str(spec), str(log), "--compile-reviewed"]
+    spec_pin = [*discover, "--expected-spec-file-sha256", digest]
+
+    def pinned(goldens):
+        return [*spec_pin, "--expected-goldens-sha256", sha256(goldens).hexdigest()]
+
+    def rejected(argv, message):
+        with pytest.raises(SystemExit, match="2"):
+            main(argv)
+        observed = capsys.readouterr()
+        assert message in observed.err
+        assert not observed.out
+        assert not registry.exists()
+        assert not receipts.exists()
+
+    write_log(*rows[:2])
+    main(pinned(original))
+    assert json.loads(capsys.readouterr().out)["status"] == "below_threshold"
+    assert not golden_path.parent.exists()
+    assert not registry.exists()
+    assert not receipts.exists()
+
+    write_log(*rows)
+    rejected(spec_pin, "requires both reviewed SHA-256 pins")
+    rejected(pinned(original), "goldens not found")
+    golden_path.parent.mkdir(parents=True)
+    golden_path.write_bytes(original + b"\n")
+    rejected(pinned(original), "E_GOLDENS_DRIFT")
+
+    draft = b'{"case_id":"draft","input_text":"sample","extracted":{},"expected":null}\n'
+    golden_path.write_bytes(draft)
+    rejected(pinned(draft), "E_GOLDEN_SHAPE")
+
+    invalid = [json.loads(line) for line in original.splitlines() if line.strip()]
+    invalid[0]["expected"]["reason"] = "does-not-match"
+    mismatched = "\n".join(map(json.dumps, invalid)).encode()
+    golden_path.write_bytes(mismatched)
+    rejected(pinned(mismatched), "artifact failed gates")
+
+    golden_path.write_bytes(original)
+    main(pinned(original))
+    decision = json.loads(capsys.readouterr().out)
+    assert decision["status"] == "compiled"
+    assert decision["compile"]["shipped"] is True
+    assert Path(decision["compile"]["artifact"]).is_file()
+    receipt = json.loads(Path(decision["compile"]["receipt"]).read_text(encoding="utf-8"))
+    assert receipt["spec_file_sha256"] == digest
+    assert receipt["goldens_sha256"] == sha256(original).hexdigest()
+    assert receipt["discovery"] == {
+        "observations_sha256": sha256(log.read_bytes()).hexdigest(),
+        "distinct_observations": 3,
+        "min_observations": 3,
+    }
+    assert [gate["gate"] for gate in receipt["gates"]] == ["security", "syntax", "execution", "accuracy"]
+    assert all(gate["passed"] for gate in receipt["gates"])
+
+    spec.write_bytes(spec.read_bytes() + b"\n# changed after review\n")
+    with pytest.raises(SystemExit, match="2"):
+        main(pinned(original))
+    assert "E_SPEC_DRIFT" in capsys.readouterr().err
+
+
 def test_discovery_bounds_input_and_omits_rejected_payload(discovery, capsys):
     spec, log, digest, write_log = discovery
     discover = ["discover", str(spec), str(log)]

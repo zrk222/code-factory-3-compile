@@ -59,6 +59,7 @@ def write_receipt(out_dir: Path, *, spec_id: str, spec_sha: str, artifact_sha: s
         "spec_id": spec_id, "spec_sha": spec_sha, "artifact_sha": artifact_sha,
         **({"spec_file_sha256": compile_meta["spec_file_sha256"]} if "spec_file_sha256" in compile_meta else {}),
         **({"goldens_sha256": compile_meta["goldens_sha256"]} if "goldens_sha256" in compile_meta else {}),
+        **({"discovery": compile_meta["discovery"]} if "discovery" in compile_meta else {}),
         "doctrine_hash": doctrine_hash(),
         "engine": compile_meta.get("engine"),
         "attempts": compile_meta.get("attempts", 1),
