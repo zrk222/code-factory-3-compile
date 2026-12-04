@@ -111,6 +111,14 @@ With Code Factory installed:
 - `cache: factory-proofs` uses `factory proofs plan` / `record` to reuse proven gate runs.
 
 Other commands:
+- `hsf discover specs/my_workflow.yaml observations.jsonl` reports when at least three
+  distinct decisions refer to the exact SHA-256 of that spec file. Each UTF-8 JSONL row
+  contains only an opaque `observation_id` and lowercase `spec_file_sha256` from the
+  caller's decision log. Duplicate IDs count once, conflicting IDs fail, and older spec
+  digests do not count. Keep decision inputs, answers, and personal data out of the log.
+- A discovery result with `review_required` includes the draft command and a hash-pinned
+  compile command. Review the spec and independently label the golden cases before
+  running compile. Discovery reads local files and reports candidate status.
 - `hsf goldens-draft <spec>` drafts golden *inputs* (`expected: null`) for review. Compile never reads the draft.
 - `--root` on `compile`, `goldens`, `challenge` and `aku` keeps every output under one project root.
 

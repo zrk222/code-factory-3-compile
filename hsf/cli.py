@@ -109,6 +109,68 @@ def cmd_goldens_draft(args):
     print("fill every `expected`, then save the reviewed file as cases.jsonl; compile ignores the draft")
 
 
+def cmd_discover(args):
+    """Identify a compile candidate from distinct, spec-bound decision observations."""
+    import hashlib
+    import re
+
+    from hsf.spec import load_spec
+
+    if args.min_observations < 2:
+        raise CliError("--min-observations must be at least 2")
+    spec_path = _resolve_existing(args.spec, kind="spec").resolve()
+    spec_file_sha256 = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+    spec, _ = load_spec(spec_path, expected_file_sha256=spec_file_sha256)
+    _resolve_activities(spec)
+    root = Path(args.root).resolve() if args.root else spec_path.parent.parent
+    observations = _resolve_existing(args.observations)
+    try:
+        with observations.open("rb") as stream:
+            data = stream.read(1_048_577)
+        if len(data) > 1_048_576:
+            raise CliError("decision observations exceed 1 MiB")
+        lines = data.decode("utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise CliError("decision observations must be a readable UTF-8 JSONL file") from exc
+
+    observed = {}
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise CliError(f"decision observation line {number} is invalid JSON") from None
+        if not isinstance(row, dict) or set(row) != {"observation_id", "spec_file_sha256"}:
+            raise CliError(f"decision observation line {number} requires observation_id and spec_file_sha256")
+        observation_id, digest = row["observation_id"], row["spec_file_sha256"]
+        if not (isinstance(observation_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", observation_id)
+                and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)):
+            raise CliError(f"decision observation line {number} has an invalid ID or SHA-256")
+        if observed.setdefault(observation_id, digest) != digest:
+            raise CliError(f"decision observation line {number} reuses an ID for a different spec digest")
+
+    count = sum(digest == spec_file_sha256 for digest in observed.values())
+    candidate = count >= args.min_observations
+    result = {
+        "schema": "hsf.compile-discovery.v1",
+        "workflow_spec": spec.workflow_spec,
+        "spec_file_sha256": spec_file_sha256,
+        "observations_sha256": hashlib.sha256(data).hexdigest(),
+        "distinct_observations": count,
+        "min_observations": args.min_observations,
+        "status": "review_required" if candidate else "below_threshold",
+    }
+    if candidate:
+        result["draft_argv"] = ["hsf", "goldens-draft", str(spec_path), "--root", str(root)]
+        result["review"] = "Review the spec and save independently labeled cases as cases.jsonl before compiling."
+        result["compile_after_review_argv"] = [
+            "hsf", "compile", str(spec_path), "--root", str(root),
+            "--expected-spec-file-sha256", spec_file_sha256, "--json",
+        ]
+    print(json.dumps(result, sort_keys=True))
+
+
 def _json_arg(raw: str, *, name: str) -> dict:
     if not raw:
         return {}
@@ -348,6 +410,12 @@ def main(argv=None):
     s = sub.add_parser("goldens-draft", help="draft golden inputs for review (expected answers are left null)")
     s.add_argument("spec"); s.add_argument("--root"); s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_goldens_draft)
+    s = sub.add_parser("discover", help="report a reviewable compile candidate from recurring decisions")
+    s.add_argument("spec")
+    s.add_argument("observations", help="UTF-8 JSONL containing observation_id and spec_file_sha256")
+    s.add_argument("--min-observations", type=int, default=3)
+    s.add_argument("--root", help="project root for the suggested golden draft and compile commands")
+    s.set_defaults(fn=cmd_discover)
     s = sub.add_parser("init", help="scaffold a spec and golden file for a new workflow")
     s.add_argument("name"); s.set_defaults(fn=cmd_init)
     s = sub.add_parser("demo", help="compile, gate and run the bundled example end to end")
