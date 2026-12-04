@@ -66,13 +66,26 @@ _GOLDEN_KEYS = ("input_text", "extracted", "expected", "case_id")
 
 
 def _goldens_for(spec_id: str, root: Path | None = None) -> list[dict]:
+    rows, _ = _read_goldens(spec_id, root)
+    return rows
+
+
+def _read_goldens(
+    spec_id: str, root: Path | None = None, *, expected_sha256: str | None = None
+) -> tuple[list[dict], str]:
+    from hashlib import sha256
+
     p = (root or Path(".")) / "goldens" / spec_id / "cases.jsonl"
     if not p.exists():
         raise CliError(f"goldens not found for spec_id={spec_id!r}: {p}. "
                        f"Draft inputs with `hsf goldens-draft specs/<spec>.yaml`, fill every `expected`, "
                        f"then save the file as {p.name}")
+    data = p.read_bytes()
+    digest = sha256(data).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise CliError("E_GOLDENS_DRIFT: reviewed golden bytes differ from the handoff")
     rows = []
-    for number, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(data.decode("utf-8").splitlines(), 1):
         if not line.strip():
             continue
         try:
@@ -85,7 +98,7 @@ def _goldens_for(spec_id: str, root: Path | None = None) -> list[dict]:
             raise CliError(f"E_GOLDEN_SHAPE: {p}:{number}: each row needs input_text, extracted, case_id and "
                            f"expected{{status, reason}} (missing: {', '.join(missing) or 'expected.status/reason'})")
         rows.append(row)
-    return rows
+    return rows, digest
 
 def _rooted(path: str, root: str | None) -> Path:
     """Resolve a relative output path against --root (H-CON-1); without --root keep today's cwd behaviour."""
@@ -107,6 +120,93 @@ def cmd_goldens_draft(args):
     out.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows), encoding="utf-8")
     print(f"drafted {len(rows)} case(s): {out}")
     print("fill every `expected`, then save the reviewed file as cases.jsonl; compile ignores the draft")
+
+
+def cmd_discover(args):
+    """Identify a compile candidate from distinct, spec-bound decision observations."""
+    import hashlib
+    import re
+
+    from hsf.spec import load_spec
+
+    if args.min_observations < 2:
+        raise CliError("--min-observations must be at least 2")
+    spec_path = _resolve_existing(args.spec, kind="spec").resolve()
+    spec_file_sha256 = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+    if args.compile_reviewed and (
+        not args.expected_spec_file_sha256 or not args.expected_goldens_sha256
+    ):
+        raise CliError("--compile-reviewed requires both reviewed SHA-256 pins")
+    if args.compile_reviewed and spec_file_sha256 != args.expected_spec_file_sha256:
+        raise CliError("E_SPEC_DRIFT: workflow spec bytes differ from the handoff")
+    spec, _ = load_spec(spec_path, expected_file_sha256=spec_file_sha256)
+    _resolve_activities(spec)
+    root = Path(args.root).resolve() if args.root else spec_path.parent.parent
+    observations = _resolve_existing(args.observations)
+    try:
+        with observations.open("rb") as stream:
+            data = stream.read(1_048_577)
+        if len(data) > 1_048_576:
+            raise CliError("decision observations exceed 1 MiB")
+        lines = data.decode("utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise CliError("decision observations must be a readable UTF-8 JSONL file") from exc
+
+    observed = {}
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise CliError(f"decision observation line {number} is invalid JSON") from None
+        if not isinstance(row, dict) or set(row) != {"observation_id", "spec_file_sha256"}:
+            raise CliError(f"decision observation line {number} requires observation_id and spec_file_sha256")
+        observation_id, digest = row["observation_id"], row["spec_file_sha256"]
+        if not (isinstance(observation_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", observation_id)
+                and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)):
+            raise CliError(f"decision observation line {number} has an invalid ID or SHA-256")
+        if observed.setdefault(observation_id, digest) != digest:
+            raise CliError(f"decision observation line {number} reuses an ID for a different spec digest")
+
+    count = sum(digest == spec_file_sha256 for digest in observed.values())
+    candidate = count >= args.min_observations
+    result = {
+        "schema": "hsf.compile-discovery.v1",
+        "workflow_spec": spec.workflow_spec,
+        "spec_file_sha256": spec_file_sha256,
+        "observations_sha256": hashlib.sha256(data).hexdigest(),
+        "distinct_observations": count,
+        "min_observations": args.min_observations,
+        "status": "review_required" if candidate else "below_threshold",
+    }
+    if candidate and args.compile_reviewed:
+        from hsf.foundry.compiler import CompileError
+
+        compile_args = argparse.Namespace(
+            spec=str(spec_path), root=str(root), registry="registry_store",
+            expected_spec_file_sha256=args.expected_spec_file_sha256,
+            expected_goldens_sha256=args.expected_goldens_sha256,
+            engine="template", remediation="template-fallback", signing_key=None,
+            challenge=False, json=True,
+        )
+        evidence = {
+            key: result[key]
+            for key in ("observations_sha256", "distinct_observations", "min_observations")
+        }
+        try:
+            result["compile"] = _compile_one(compile_args, discovery=evidence, emit=False)
+        except (CompileError, OSError, UnicodeError) as exc:
+            raise CliError(str(exc)) from exc
+        result["status"] = "compiled"
+    elif candidate:
+        result["draft_argv"] = ["hsf", "goldens-draft", str(spec_path), "--root", str(root)]
+        result["review"] = "Review the spec and save independently labeled cases as cases.jsonl before compiling."
+        result["compile_after_review_argv"] = [
+            "hsf", "compile", str(spec_path), "--root", str(root),
+            "--expected-spec-file-sha256", spec_file_sha256, "--json",
+        ]
+    print(json.dumps(result, sort_keys=True))
 
 
 def _json_arg(raw: str, *, name: str) -> dict:
@@ -155,8 +255,7 @@ def cmd_compile(args):
     args.spec = specs
 
 
-def _compile_one(args):
-    import hashlib
+def _compile_one(args, *, discovery: dict | None = None, emit: bool = True):
     from hsf.foundry.regeneration import compile_with_regeneration
     from hsf.gates.pipeline import run_pipeline, write_receipt
     from hsf.registry import store_artifact, RegistryError
@@ -166,7 +265,9 @@ def _compile_one(args):
     root = Path(args.root).resolve() if args.root else spec_path.parent.parent
     _resolve_activities(spec)
     args.goldens_path = root / "goldens" / spec.workflow_spec / "cases.jsonl"
-    goldens = _goldens_for(spec.workflow_spec, root)
+    goldens, goldens_sha256 = _read_goldens(
+        spec.workflow_spec, root, expected_sha256=args.expected_goldens_sha256,
+    )
     if not goldens:
         raise CliError("compile requires reviewed golden cases")
     schema = _schema_of(spec)
@@ -194,23 +295,27 @@ def _compile_one(args):
         raise CliError(str(exc)) from exc
     if args.expected_spec_file_sha256 is not None:
         meta["spec_file_sha256"] = args.expected_spec_file_sha256
-    meta["goldens_sha256"] = hashlib.sha256(args.goldens_path.read_bytes()).hexdigest()
+    meta["goldens_sha256"] = goldens_sha256
+    if discovery is not None:
+        meta["discovery"] = discovery
     receipt = write_receipt(_rooted("receipts", args.root), spec_id=spec.workflow_spec, spec_sha=sha,
                             artifact_sha=art_sha, compile_meta=meta, results=results, shipped=passed)
     challenge = _challenge(spec_path, spec, root, None) if args.challenge else None
     artifact = path.resolve()
-    if args.json:
-        print(json.dumps({"shipped": passed, "artifact": str(path), "artifact_sha256": art_sha,
-                          "receipt": str(receipt), "attempts": meta["attempts"], "engine": meta["engine"],
-                          **({"challenge": challenge} if challenge else {}),
-                          "next_argv": ["hsf", "goldens", str(artifact), spec.workflow_spec]}))
-    else:
+    payload = {"shipped": passed, "artifact": str(path), "artifact_sha256": art_sha,
+               "receipt": str(receipt), "attempts": meta["attempts"], "engine": meta["engine"],
+               **({"challenge": challenge} if challenge else {}),
+               "next_argv": ["hsf", "goldens", str(artifact), spec.workflow_spec]}
+    if emit and args.json:
+        print(json.dumps(payload))
+    elif emit:
         print(f"COMPILED {path}\nRECEIPT  {receipt}\nshipped={passed} attempts={meta['attempts']}")
         if challenge:
             print(f"CHALLENGE {challenge['receipt_path']} passed={challenge['passed']}")
         print(f"next: hsf run {artifact} --extracted '{{...}}'   or   hsf goldens {artifact} {spec.workflow_spec}")
     if challenge and not challenge["passed"]:
         raise SystemExit(1)
+    return payload
 
 
 def cmd_run(args):
@@ -330,6 +435,7 @@ def main(argv=None):
     s.add_argument("--challenge", action="store_true", help="also run `hsf challenge` after a shipped compile")
     s.add_argument("--engine", default="template", choices=["template", "llm"])
     s.add_argument("--expected-spec-file-sha256", help="pin the exact handoff YAML bytes")
+    s.add_argument("--expected-goldens-sha256", help="pin the exact reviewed cases.jsonl bytes")
     s.add_argument("--remediation", choices=["template-fallback", "off"], default="template-fallback")
     s.add_argument("--json", action="store_true", help="emit the artifact and gate receipt as JSON")
     s.add_argument("--registry", default="registry_store"); s.set_defaults(fn=cmd_compile)
@@ -348,6 +454,16 @@ def main(argv=None):
     s = sub.add_parser("goldens-draft", help="draft golden inputs for review (expected answers are left null)")
     s.add_argument("spec"); s.add_argument("--root"); s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_goldens_draft)
+    s = sub.add_parser("discover", help="report a reviewable compile candidate from recurring decisions")
+    s.add_argument("spec")
+    s.add_argument("observations", help="UTF-8 JSONL containing observation_id and spec_file_sha256")
+    s.add_argument("--min-observations", type=int, default=3)
+    s.add_argument("--root", help="project root for the suggested golden draft and compile commands")
+    s.add_argument("--compile-reviewed", action="store_true",
+                   help="compile qualifying workflows through the standard local gates using both reviewed SHA-256 pins")
+    s.add_argument("--expected-spec-file-sha256", help="pin the reviewed YAML bytes")
+    s.add_argument("--expected-goldens-sha256", help="pin the reviewed cases.jsonl bytes")
+    s.set_defaults(fn=cmd_discover)
     s = sub.add_parser("init", help="scaffold a spec and golden file for a new workflow")
     s.add_argument("name"); s.set_defaults(fn=cmd_init)
     s = sub.add_parser("demo", help="compile, gate and run the bundled example end to end")

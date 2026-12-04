@@ -22,6 +22,7 @@ class GateSpec(BaseModel):
     kind: GateKind = "custom"
     timeout_s: int = Field(default=600, ge=1, le=7200)
     required: bool = True
+    tier: int = Field(default=0, ge=0, strict=True)
     flake_retries: int | None = Field(default=None, ge=0, le=3)
     inputs: list[str] = Field(default_factory=list)
     # Proof reuse through `factory proofs plan` (cache: factory-proofs).

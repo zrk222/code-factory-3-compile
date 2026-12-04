@@ -216,6 +216,42 @@ def test_parallel_gates_keep_declared_order(tmp_path):
     assert [run.gate for run in runs] == ["g0", "g1", "g2"] and all(run.passed for run in runs)
 
 
+@pytest.mark.parametrize("required", [True, False])
+def test_tiered_check_defers_only_after_a_required_failure(tmp_path, capsys, required):
+    gates = [
+        {"id": "later", "tier": 1, "run": f'{PY} -c "print(1)"', "flake_retries": 0},
+        {"id": "early", "tier": 0, "run": GATE, "flake_retries": 0, "required": required},
+    ]
+    app = _app(tmp_path, gates=gates)
+    argv = ["harness", "check", "--root", str(app), "--json", "--no-cache"]
+    if required:
+        with pytest.raises(SystemExit) as exit_:
+            main([*argv, "--fail-fast"])
+        assert exit_.value.code == 1
+    else:
+        main([*argv, "--fail-fast"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["passed"] is not required
+    assert [gate["gate"] for gate in report["gates"]] == (["early"] if required else ["early", "later"])
+    assert report["deferred_gates"] == (["later"] if required else [])
+    if required:
+        with pytest.raises(SystemExit):
+            main(argv)
+        full = json.loads(capsys.readouterr().out)
+        assert [gate["gate"] for gate in full["gates"]] == ["later", "early"]
+        assert "deferred_gates" not in full
+
+
+def test_harness_check_refuses_unknown_gate_before_execution(tmp_path, capsys):
+    app = _app(tmp_path)
+    with pytest.raises(SystemExit) as exit_:
+        main(["harness", "check", "--root", str(app), "--gate", "missing", "--json"])
+    assert exit_.value.code == 2
+    output = capsys.readouterr()
+    assert "unknown harness gate(s): missing" in output.err
+    assert not output.out
+
+
 def test_code_factory_gates_are_added_only_when_installed(tmp_path):
     from hsf.harness.cf import available_cf_gates
     assert available_cf_gates(lambda tool: None) == []
