@@ -71,8 +71,15 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         if os.name == "posix":
             os.killpg(proc.pid, signal.SIGKILL)
         else:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
             proc.kill()
-    except (OSError, ProcessLookupError):
+    except (OSError, ProcessLookupError, subprocess.SubprocessError):
         pass
 
 
@@ -138,12 +145,15 @@ def cache_key(gate: GateSpec, root: Path, digests: dict[str, str] | None = None)
 # What the harness and the interpreter write while checking: never an input a gate's verdict depends on, so a
 # broad `inputs: ["**"]` can still hit. Dependencies (node_modules/, .venv/) and evidence stay in the key.
 _BYPRODUCT_DIRS = ("__pycache__/", ".pytest_cache/", ".mypy_cache/")
+_BYPRODUCT_SEGMENTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache"})
 
 
 def _harness_byproduct(path: str) -> bool:
     from .guard import CACHE_FILE, HARNESS_WRITES, matches
-    return (path == CACHE_FILE or matches(path, HARNESS_WRITES)
-            or path.endswith(_BYPRODUCT_DIRS) and path.rsplit("/", 2)[-2] + "/" in _BYPRODUCT_DIRS)
+    normalized = path.replace("\\", "/")
+    if normalized == CACHE_FILE or matches(normalized, HARNESS_WRITES):
+        return True
+    return any(segment in _BYPRODUCT_SEGMENTS for segment in normalized.split("/"))
 
 
 def _load_cache(root: Path) -> dict:
