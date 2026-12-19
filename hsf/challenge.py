@@ -36,8 +36,13 @@ def challenge_spec(spec_path: Path, golden_path: Path | None = None) -> dict:
     spec_path = Path(spec_path)
     spec, sha = load_spec(spec_path)
     source, _ = compile_spec(spec, sha, engine="template")
-    golden_path = Path(golden_path or Path("goldens") / spec.workflow_spec / "cases.jsonl")
+    # Same default as `hsf challenge`: the project root is the spec directory's parent, never the CWD.
+    golden_path = Path(golden_path) if golden_path else (
+        spec_path.resolve().parent.parent / "goldens" / spec.workflow_spec / "cases.jsonl")
     cases = _goldens(golden_path)
+    # A mutant only counts as killed if the unmutated artifact passes the goldens; otherwise every
+    # mutant "fails" for free (empty goldens or wrong expectations would pass the challenge).
+    baseline_passed = bool(cases) and accuracy_gate(source, cases).passed
     mutations = []
     matches = []
     statuses = _decision_statuses(source)
@@ -55,6 +60,8 @@ def challenge_spec(spec_path: Path, golden_path: Path | None = None) -> dict:
         elif status is not None:
             pending_trace = None
         offset += len(line)
+    if not baseline_passed:
+        matches = []
     for index, (start, end, trace) in enumerate(matches, 1):
         mutant = source[:start] + json.dumps(f"__MUTANT_{index}__") + source[end:]
         result = accuracy_gate(mutant, cases)
@@ -81,7 +88,8 @@ def challenge_spec(spec_path: Path, golden_path: Path | None = None) -> dict:
         "brick": "hsf",
         "feature": spec.workflow_spec,
         "stage": "decision_counterfactual",
-        "passed": bool(matches) and killed == len(mutations),
+        "passed": baseline_passed and bool(matches) and killed == len(mutations),
+        "baseline": {"passed": baseline_passed, "cases": len(cases)},
         "mutants_total": len(mutations),
         "mutants_killed": killed,
         "mutations": mutations,
