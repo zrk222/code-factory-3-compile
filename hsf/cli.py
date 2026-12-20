@@ -1,6 +1,6 @@
 """hsf CLI: validate | compile | run | goldens | bench  (stdlib argparse; zero extra deps)."""
 from __future__ import annotations
-import argparse, glob, json, sys
+import argparse, glob, json, os, sys, tempfile
 from pathlib import Path
 
 class CliError(RuntimeError):
@@ -405,9 +405,21 @@ def _challenge(spec_path: Path, spec, root: Path, output: str | None, feature: s
     if feature:  # the brick feature name Code Factory's passport binds; the workflow id stays in workflow_spec
         payload["feature"] = feature
     out = Path(output) if output else root / ".hsf" / spec.workflow_spec / "challenge.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    _atomic_write_text(out, json.dumps(payload, indent=2, sort_keys=True))
     return payload | {"receipt_path": str(out)}
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write via a sibling temp file and os.replace so a crash never leaves a torn receipt."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def cmd_challenge(args):
